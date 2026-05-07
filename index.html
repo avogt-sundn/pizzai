@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PizzAI — your on-device pizza advisor</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: system-ui, sans-serif;
+      background: #1a1a1a;
+      color: #f0ece4;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+    }
+
+    header {
+      background: #c0392b;
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    header h1 { font-size: 1.25rem; letter-spacing: 0.03em; }
+    header span { font-size: 1.6rem; }
+
+    #status-bar {
+      background: #111;
+      font-size: 0.75rem;
+      color: #aaa;
+      padding: 6px 20px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      min-height: 32px;
+    }
+    #status-bar .dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: #555; flex-shrink: 0;
+    }
+    #status-bar .dot.loading { background: #f39c12; animation: pulse 1s infinite; }
+    #status-bar .dot.ready   { background: #27ae60; }
+    #status-bar .dot.error   { background: #c0392b; }
+    #progress { flex: 1; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+
+    #chat {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .msg {
+      max-width: 72%;
+      padding: 10px 14px;
+      border-radius: 16px;
+      line-height: 1.5;
+      font-size: 0.92rem;
+      white-space: pre-wrap;
+    }
+    .msg.user {
+      align-self: flex-end;
+      background: #c0392b;
+      border-bottom-right-radius: 4px;
+    }
+    .msg.assistant {
+      align-self: flex-start;
+      background: #2c2c2c;
+      border-bottom-left-radius: 4px;
+    }
+    .msg.system {
+      align-self: center;
+      background: transparent;
+      color: #888;
+      font-size: 0.8rem;
+      font-style: italic;
+      max-width: 100%;
+      text-align: center;
+    }
+
+    #suggestions {
+      padding: 0 20px 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .chip {
+      background: #2c2c2c;
+      border: 1px solid #444;
+      border-radius: 20px;
+      padding: 6px 14px;
+      font-size: 0.82rem;
+      cursor: pointer;
+      color: #f0ece4;
+      transition: background 0.15s;
+    }
+    .chip:hover { background: #3a3a3a; }
+
+    #input-row {
+      display: flex;
+      gap: 10px;
+      padding: 12px 20px 16px;
+      flex-shrink: 0;
+      background: #111;
+    }
+    #user-input {
+      flex: 1;
+      background: #2c2c2c;
+      border: 1px solid #444;
+      border-radius: 24px;
+      padding: 10px 16px;
+      color: #f0ece4;
+      font-size: 0.92rem;
+      outline: none;
+    }
+    #user-input:focus { border-color: #c0392b; }
+    #send-btn {
+      background: #c0392b;
+      border: none;
+      border-radius: 24px;
+      padding: 10px 20px;
+      color: #fff;
+      font-size: 0.92rem;
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.15s;
+    }
+    #send-btn:hover:not(:disabled) { background: #a93226; }
+    #send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+
+<header>
+  <span>🍕</span>
+  <h1>PizzAI — your on-device pizza advisor</h1>
+</header>
+
+<div id="status-bar">
+  <div class="dot loading" id="status-dot"></div>
+  <span id="progress">Loading model… (first visit ~270 MB download, cached after that)</span>
+</div>
+
+<div id="chat">
+  <div class="msg system">All inference runs locally in your browser. Nothing is sent to any server.</div>
+</div>
+
+<div id="suggestions">
+  <button class="chip" onclick="quickSend(this)">What goes on a Margherita?</button>
+  <button class="chip" onclick="quickSend(this)">Suggest a pizza for someone who loves spicy food</button>
+  <button class="chip" onclick="quickSend(this)">Does pineapple belong on pizza?</button>
+  <button class="chip" onclick="quickSend(this)">What wine pairs with a Quattro Formaggi?</button>
+  <button class="chip" onclick="quickSend(this)">Build me a custom pizza with mushrooms and no meat</button>
+</div>
+
+<div id="input-row">
+  <input id="user-input" type="text" placeholder="Ask about pizza combinations…" disabled />
+  <button id="send-btn" disabled onclick="sendMessage()">Send</button>
+</div>
+
+<script type="module">
+  import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3/dist/transformers.min.js';
+
+  // Use browser cache (OPFS) so the model survives page reload
+  env.useBrowserCache = true;
+  env.allowLocalModels = false;
+
+  const SYSTEM_PROMPT = `You are PizzAI, a friendly and opinionated pizza expert working at a Naples-style pizzeria.
+Your job: help customers choose and combine pizza toppings, crusts, sauces, and sides.
+Rules:
+- Keep answers short (2-4 sentences max).
+- Be enthusiastic but honest — call out bad combinations gently.
+- Always suggest one specific pizza or combination at the end of your reply.
+- Never discuss topics unrelated to pizza, food, or drinks.`;
+
+  const history = [];
+
+  let generator = null;
+  let ready = false;
+
+  const dot      = document.getElementById('status-dot');
+  const progress = document.getElementById('progress');
+  const input    = document.getElementById('user-input');
+  const sendBtn  = document.getElementById('send-btn');
+  const chat     = document.getElementById('chat');
+
+  function setStatus(state, text) {
+    dot.className = 'dot ' + state;
+    progress.textContent = text;
+  }
+
+  function addMsg(role, text) {
+    const div = document.createElement('div');
+    div.className = 'msg ' + role;
+    div.textContent = text;
+    chat.appendChild(div);
+    chat.scrollTop = chat.scrollHeight;
+    return div;
+  }
+
+  async function init() {
+    try {
+      generator = await pipeline(
+        'text-generation',
+        'HuggingFaceTB/SmolLM2-135M-Instruct',
+        {
+          dtype: 'q4',
+          device: 'webgpu',
+          progress_callback: (p) => {
+            if (p.status === 'downloading') {
+              const pct = p.total ? Math.round((p.loaded / p.total) * 100) : '…';
+              setStatus('loading', `Downloading model: ${p.file} — ${pct}%`);
+            } else if (p.status === 'loading') {
+              setStatus('loading', `Loading ${p.file}…`);
+            }
+          },
+        }
+      );
+    } catch (e) {
+      // WebGPU not available — fall back to WASM (slower)
+      setStatus('loading', 'WebGPU unavailable, falling back to WASM (slower)…');
+      generator = await pipeline(
+        'text-generation',
+        'HuggingFaceTB/SmolLM2-135M-Instruct',
+        {
+          dtype: 'q4',
+          device: 'wasm',
+          progress_callback: (p) => {
+            if (p.status === 'downloading') {
+              const pct = p.total ? Math.round((p.loaded / p.total) * 100) : '…';
+              setStatus('loading', `Downloading model: ${p.file} — ${pct}%`);
+            }
+          },
+        }
+      );
+    }
+
+    ready = true;
+    setStatus('ready', 'Model ready — running 100% locally in your browser');
+    input.disabled = false;
+    sendBtn.disabled = false;
+    input.focus();
+
+    addMsg('assistant', "Ciao! 👋 I'm PizzAI. Tell me what you're in the mood for and I'll suggest the perfect pizza combination!");
+  }
+
+  async function chat_completion(userText) {
+    history.push({ role: 'user', content: userText });
+
+    const messages = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      ...history,
+    ];
+
+    const result = await generator(messages, {
+      max_new_tokens: 180,
+      temperature: 0.7,
+      do_sample: true,
+      repetition_penalty: 1.1,
+    });
+
+    const reply = result[0].generated_text.at(-1).content.trim();
+    history.push({ role: 'assistant', content: reply });
+    return reply;
+  }
+
+  window.sendMessage = async function () {
+    const text = input.value.trim();
+    if (!text || !ready) return;
+    input.value = '';
+    sendBtn.disabled = true;
+    input.disabled = true;
+
+    addMsg('user', text);
+    const thinking = addMsg('assistant', '…');
+    setStatus('loading', 'Generating…');
+
+    try {
+      const reply = await chat_completion(text);
+      thinking.textContent = reply;
+    } catch (err) {
+      thinking.textContent = '⚠️ Error: ' + err.message;
+      setStatus('error', 'Inference error');
+    } finally {
+      if (ready) {
+        setStatus('ready', 'Model ready — running 100% locally in your browser');
+        sendBtn.disabled = false;
+        input.disabled = false;
+        input.focus();
+      }
+    }
+  };
+
+  window.quickSend = function (btn) {
+    if (!ready) return;
+    input.value = btn.textContent;
+    sendMessage();
+  };
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  });
+
+  init();
+</script>
+</body>
+</html>
